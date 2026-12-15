@@ -60,6 +60,8 @@ const PORT = process.env.PORT || 8080;
 
 // Custom user data directory to avoid filling /tmp
 const USER_DATA_DIR = path.join(__dirname, ".chrome-profile");
+// HEADLESS=false shows the Chrome window (e.g. to solve a captcha by hand).
+const HEADLESS = process.env.HEADLESS !== "false";
 
 // User agent - Safari on macOS
 const DEFAULT_UA =
@@ -347,7 +349,7 @@ async function ensureBrowser() {
     }
 
     const b = await puppeteer.launch({
-      headless: "new",
+      headless: HEADLESS ? "new" : false,
       executablePath: getChromePath(),
       args: browserArgs,
       userDataDir: USER_DATA_DIR,
