@@ -453,6 +453,74 @@ async function dismissTikTokErrorIfPresent(page, maxAttempts = 2) {
   return true;
 }
 
+/** Run fetch() inside an identity's page (cookies + TikTok's own context). */
+function fetchInPage(page, url) {
+  return page.evaluate(async (url) => {
+    try {
+      const response = await fetch(url, {
+        credentials: "include",
+        headers: { Accept: "application/json, text/html;q=0.9, */*;q=0.8" },
+      });
+      const text = await response.text();
+      const contentType = response.headers.get("content-type") || "";
+      // API endpoints answer JSON; page URLs (e.g. /@user/video/123) answer
+      // HTML. Parse JSON when possible, otherwise hand back the raw text so
+      // callers can extract embedded page data themselves.
+      let data = null;
+      let raw = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch (e) {
+          raw = text;
+        }
+      }
+      return {
+        status: response.status,
+        bodyLength: text.length,
+        contentType,
+        data,
+        text: raw,
+      };
+    } catch (e) {
+      return { error: e.message };
+    }
+  }, url);
+}
+
+/** A page fetch (not /api/) that got TikTok's WAF challenge or a bare 403. */
+function isWafBlocked(targetUrl, r) {
+  if (!r || r.error) return false;
+  let isApi = false;
+  try {
+    isApi = new URL(targetUrl).pathname.startsWith("/api/");
+  } catch (e) {}
+  if (isApi) return false;
+  if (r.text && r.text.includes("_wafchallengeid")) return true;
+  return r.status === 403 && !r.bodyLength;
+}
+
+/**
+ * Navigate the identity's page so the browser itself runs TikTok's WAF
+ * challenge and stores a fresh clearance cookie. Concurrent requests on the
+ * same identity wait for it (a navigation would kill their page.evaluate).
+ */
+function refreshWafClearance(idn) {
+  if (idn.wafRefresh) return idn.wafRefresh;
+  idn.wafRefresh = (async () => {
+    await idn.page.goto("https://www.tiktok.com/@zara", {
+      waitUntil: "domcontentloaded",
+      timeout: 30000,
+    });
+    await new Promise((r) => setTimeout(r, 2500));
+    await dismissTikTokErrorIfPresent(idn.page);
+    await idn.updateCookies();
+  })().finally(() => {
+    idn.wafRefresh = null;
+  });
+  return idn.wafRefresh;
+}
+
 /**
  * Prime one identity's page with TikTok's page context and the LOCAL SDK.
  * Injects the local SDK BEFORE page loads using evaluateOnNewDocument.
@@ -1321,37 +1389,27 @@ async function handleRequest(req, res) {
         targetUrl.substring(0, 80) + "...",
       );
 
-      const fetchResult = await idn.page.evaluate(async (url) => {
+      if (idn.wafRefresh) await idn.wafRefresh; // another request is re-clearing this identity
+      let fetchResult = await fetchInPage(idn.page, targetUrl);
+
+      // Page loads (not /api/) need a WAF clearance that the identity only got
+      // when it was created, and it expires after a few minutes: TikTok then
+      // answers the challenge page (or a bare 403). fetch() can't run that
+      // challenge, but a real navigation does — re-clear and try once more.
+      if (isWafBlocked(targetUrl, fetchResult)) {
+        console.log(
+          `[Identity ${idn.id}] WAF challenge on page fetch — re-clearing`,
+        );
         try {
-          const response = await fetch(url, {
-            credentials: "include",
-            headers: { Accept: "application/json, text/html;q=0.9, */*;q=0.8" },
-          });
-          const text = await response.text();
-          const contentType = response.headers.get("content-type") || "";
-          // API endpoints answer JSON; page URLs (e.g. /@user/video/123) answer
-          // HTML. Parse JSON when possible, otherwise hand back the raw text so
-          // callers can extract embedded page data themselves.
-          let data = null;
-          let raw = null;
-          if (text) {
-            try {
-              data = JSON.parse(text);
-            } catch (e) {
-              raw = text;
-            }
-          }
-          return {
-            status: response.status,
-            bodyLength: text.length,
-            contentType,
-            data,
-            text: raw,
-          };
+          await refreshWafClearance(idn);
+          fetchResult = await fetchInPage(idn.page, targetUrl);
+          console.log(
+            `[Identity ${idn.id}] After re-clear: ${isWafBlocked(targetUrl, fetchResult) ? "still blocked" : "ok"}`,
+          );
         } catch (e) {
-          return { error: e.message };
+          console.log(`[Identity ${idn.id}] WAF re-clear failed:`, e.message);
         }
-      }, targetUrl);
+      }
 
       console.log(
         "[Server] Fetch result:",
