@@ -50,7 +50,10 @@ import {
   maskProxy,
   proxyServerArg,
   proxyUrl,
+  parseProxy,
+  proxyKey,
 } from "./proxy-pool.mjs";
+import { probeThrough } from "./proxy-probe.mjs";
 
 // Use stealth plugin with default evasions
 puppeteer.use(StealthPlugin());
@@ -136,7 +139,38 @@ try {
 
 // IDENTITY_POOL_SIZE, or proxies × IDENTITIES_PER_PROXY with PROXY_LIST /
 // PROXY_FILE, or 3 (also for the legacy single PROXY_HOST) — see loadProxyConfig.
-const IDENTITY_POOL_SIZE = proxyConfig.poolSize;
+// Without an explicit IDENTITY_POOL_SIZE it follows the live proxy capacity, so
+// it changes when PUT /proxies swaps the list or a proxy is marked dead.
+const EXPLICIT_POOL_SIZE = !!process.env.IDENTITY_POOL_SIZE;
+let IDENTITY_POOL_SIZE = proxyConfig.poolSize;
+function recomputePoolSize() {
+  if (EXPLICIT_POOL_SIZE) return;
+  if (proxyPool.enabled) IDENTITY_POOL_SIZE = Math.max(1, proxyPool.capacity);
+}
+
+// REQUIRE_PROXY=1: never run an identity on the host's own IP. With no live
+// proxy, identities are not created and /fetch answers 503 PROXY_UNAVAILABLE.
+// (A configured pool whose proxies are all dead never falls back to direct
+// either way.)
+const REQUIRE_PROXY = /^(1|true)$/i.test(process.env.REQUIRE_PROXY || "");
+// Set once a controller has pushed a list with PUT /proxies: from then on an
+// empty list means "no proxy", never "go direct".
+let proxiesManaged = false;
+class ProxyUnavailableError extends Error {
+  constructor(msg = "No live proxy available") {
+    super(msg);
+    this.code = "PROXY_UNAVAILABLE";
+  }
+}
+
+// After this many identity starts fail in a row (pool-wide), stop minting for
+// INIT_BACKOFF_MS. On 16/12/2026 two expired proxies made the pool mint 7,812
+// doomed identities in 12 h — one Chrome context per incoming request.
+const INIT_FAIL_BACKOFF_AFTER =
+  Number(process.env.INIT_FAIL_BACKOFF_AFTER) || 6;
+const INIT_BACKOFF_MS = Number(process.env.INIT_BACKOFF_MS) || 60_000;
+let initFailStreak = 0;
+let initBackoffUntil = 0;
 // Signatures one identity may emit before it is retired. The identity's
 // ttwid/msToken is what TikTok keys on; at high volume (and from many egress
 // IPs) a single identity is flagged within minutes, after which item_list
@@ -661,12 +695,25 @@ async function initPageWithLocalSdk(idn) {
  * cookie jar → separate ttwid / msToken / tt_chain_token), own page, own SDK.
  */
 async function createIdentity() {
-  const b = await ensureBrowser();
+  if (Date.now() < initBackoffUntil) {
+    throw new Error(
+      `Identity creation paused ${Math.ceil((initBackoffUntil - Date.now()) / 1000)}s after ${initFailStreak} failed starts in a row`,
+    );
+  }
+  // Decide on the proxy before touching Chrome: no live proxy → no identity.
+  const proxy = proxyPool.acquire();
+  if (!proxy && (REQUIRE_PROXY || proxiesManaged || proxyPool.enabled)) {
+    throw new ProxyUnavailableError();
+  }
+  const b = await ensureBrowser().catch((e) => {
+    proxyPool.release(proxy);
+    throw e;
+  });
   const idn = new Identity();
   console.log(`[Identity ${idn.id}] Creating...`);
 
   // Pin a proxy for this identity's whole life (released in destroyIdentity).
-  idn.proxy = proxyPool.acquire();
+  idn.proxy = proxy;
   if (idn.proxy) {
     console.log(`[Identity ${idn.id}] Proxy: ${maskProxy(idn.proxy)}`);
   }
@@ -728,21 +775,56 @@ async function createIdentity() {
     idn.createdAt = Date.now();
     idn.ready = true;
     proxyPool.markHealthy(idn.proxy);
+    proxyPool.record(idn.proxy, "initOk");
+    initFailStreak = 0;
     console.log(`[Identity ${idn.id}] Ready`);
     return idn;
   } catch (e) {
     console.error(`[Identity ${idn.id}] Init error:`, e.message);
-    // A failed warm-up is most often the proxy (dead, slow, auth refused):
-    // bench it so the replacement identity lands on another one.
+    // A failed warm-up is most often the proxy (dead, slow, auth refused).
+    // Ask the proxy directly: a 407 means its credentials are gone for good
+    // (expired plan) → dead, never retried; anything else → bench it so the
+    // replacement identity lands on another one.
     if (idn.proxy) {
-      proxyPool.penalize(idn.proxy, "identity init failed");
+      proxyPool.record(idn.proxy, "initFail");
+      await judgeProxy(idn.proxy, `identity ${idn.id} init failed`);
+    }
+    initFailStreak++;
+    if (initFailStreak >= INIT_FAIL_BACKOFF_AFTER) {
+      initBackoffUntil = Date.now() + INIT_BACKOFF_MS;
       console.error(
-        `[Identity ${idn.id}] Proxy benched for ${Math.round(proxyPool.penaltyMs / 1000)}s: ${maskProxy(idn.proxy)}`,
+        `[Server] ${initFailStreak} identity starts failed in a row — pausing identity creation for ${INIT_BACKOFF_MS / 1000}s`,
       );
     }
     await destroyIdentity(idn);
     throw e;
   }
+}
+
+/**
+ * A proxy just failed an identity start or a page fetch: probe it from Node.
+ * 407 → mark dead (and shrink the pool); otherwise bench it for penaltyMs.
+ */
+async function judgeProxy(proxy, why) {
+  let probe = null;
+  try {
+    probe = await probeThrough(proxy, { timeoutMs: 10_000 });
+  } catch (e) {}
+  if (probe?.result === "auth_407") {
+    if (proxyPool.markDead(proxy, "auth_407")) {
+      recomputePoolSize();
+      console.error(
+        `[Server] Proxy DEAD (407, credentials refused): ${maskProxy(proxy)} — ${why}; ${proxyPool.usableCount} live prox${proxyPool.usableCount === 1 ? "y" : "ies"} left`,
+      );
+    }
+    return "dead";
+  }
+  const reason = probe && probe.result !== "ok" ? probe.result : why;
+  proxyPool.penalize(proxy, reason);
+  console.error(
+    `[Server] Proxy benched for ${Math.round(proxyPool.penaltyMs / 1000)}s (${reason}): ${maskProxy(proxy)}`,
+  );
+  return "benched";
 }
 
 async function destroyIdentity(idn) {
@@ -1237,7 +1319,7 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, `http://localhost:${PORT}`);
 
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader("Content-Type", "application/json");
 
@@ -1264,13 +1346,25 @@ async function handleRequest(req, res) {
           queueLength: requestQueue.length,
           isProcessing: isProcessingQueue,
           localSdkAvailable: !!localSdkContent,
-          proxyEnabled: PROXY_ENABLED,
+          proxyEnabled: proxyPool.enabled,
+          requireProxy: REQUIRE_PROXY || proxiesManaged,
+          usableProxies: proxyPool.usableCount,
+          initFailStreak,
+          initBackoffRemainingSec: Math.max(
+            0,
+            Math.ceil((initBackoffUntil - Date.now()) / 1000),
+          ),
           proxies: proxyPool.stats(),
           identitiesPerProxy: proxyPool.maxPerProxy,
           exposeProxyInSignature: EXPOSE_PROXY_IN_SIGNATURE,
           userAgent: currentUserAgent,
         }),
       );
+      return;
+    }
+
+    if (url.pathname === "/proxies" && req.method === "PUT") {
+      await handlePutProxies(req, res);
       return;
     }
 
@@ -1397,6 +1491,7 @@ async function handleRequest(req, res) {
       // answers the challenge page (or a bare 403). fetch() can't run that
       // challenge, but a real navigation does — re-clear and try once more.
       if (isWafBlocked(targetUrl, fetchResult)) {
+        proxyPool.record(idn.proxy, "waf");
         console.log(
           `[Identity ${idn.id}] WAF challenge on page fetch — re-clearing`,
         );
@@ -1415,6 +1510,45 @@ async function handleRequest(req, res) {
         "[Server] Fetch result:",
         fetchResult.error || `${fetchResult.bodyLength} bytes`,
       );
+
+      // "Failed to fetch" = the request never got an HTTP answer: the
+      // identity's proxy is down (or the page is wedged). Such an identity
+      // serves nothing, so drop it — even if it was being kept alive only
+      // because no replacement could start (identity #18 on 16/12/2026
+      // answered every request this way for 12 h) — and retry once elsewhere.
+      if (fetchResult.error && idn.proxy) {
+        proxyPool.record(idn.proxy, "fetchFail");
+        const proxy = idn.proxy;
+        const verdict = await judgeProxy(
+          proxy,
+          `identity ${idn.id} fetch failed`,
+        );
+        console.error(
+          `[Identity ${idn.id}] Dropped after failed fetch (proxy ${verdict})`,
+        );
+        await destroyIdentity(idn);
+        replaceIdentityInBackground();
+        try {
+          const other = await pickIdentity();
+          if (other && other !== idn) {
+            if (other.wafRefresh) await other.wafRefresh;
+            fetchResult = await fetchInPage(other.page, targetUrl);
+            proxyPool.record(
+              other.proxy,
+              fetchResult.error ? "fetchFail" : "fetchOk",
+            );
+            console.log(
+              `[Server] Retry on identity ${other.id}:`,
+              fetchResult.error || `${fetchResult.bodyLength} bytes`,
+            );
+          }
+        } catch (e) {
+          if (e.code === "PROXY_UNAVAILABLE") throw e;
+          console.error("[Server] Retry after failed fetch:", e.message);
+        }
+      } else if (idn.proxy) {
+        proxyPool.record(idn.proxy, "fetchOk");
+      }
 
       if (fetchResult.error) {
         res.writeHead(500);
@@ -1546,9 +1680,112 @@ async function handleRequest(req, res) {
     res.end(JSON.stringify({ error: "Not found" }));
   } catch (e) {
     console.error("[Server] Error:", e.message);
+    if (e.code === "PROXY_UNAVAILABLE") {
+      res.writeHead(503);
+      res.end(
+        JSON.stringify({
+          status: "error",
+          code: "PROXY_UNAVAILABLE",
+          message: e.message,
+        }),
+      );
+      return;
+    }
     res.writeHead(500);
     res.end(JSON.stringify({ status: "error", message: e.message }));
   }
+}
+
+/** Loopback check for the control endpoints (port 8080 is never exposed, but still). */
+function isLoopback(req) {
+  const a = req.socket.remoteAddress || "";
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+/**
+ * PUT /proxies { proxies: [{ protocol, host, port, username, password, maxIdentities }] }
+ * Replace the proxy list while running (the controller — tiktok-api — owns the
+ * list in its DB). Identities pinned to a dropped proxy are retired; the pool
+ * is then topped up on the new list.
+ */
+async function handlePutProxies(req, res) {
+  if (!isLoopback(req)) {
+    res.writeHead(403);
+    res.end(JSON.stringify({ status: "error", message: "loopback only" }));
+    return;
+  }
+  let json;
+  try {
+    json = JSON.parse(await readBody(req));
+  } catch (e) {
+    res.writeHead(400);
+    res.end(JSON.stringify({ status: "error", message: "invalid JSON" }));
+    return;
+  }
+  const list = Array.isArray(json?.proxies) ? json.proxies : null;
+  if (!list) {
+    res.writeHead(400);
+    res.end(JSON.stringify({ status: "error", message: "proxies[] required" }));
+    return;
+  }
+  const parsed = [];
+  for (const raw of list) {
+    const p = parseProxy(raw);
+    if (!p) {
+      res.writeHead(400);
+      res.end(
+        JSON.stringify({
+          status: "error",
+          message: `invalid proxy entry ${raw?.host}:${raw?.port}`,
+        }),
+      );
+      return;
+    }
+    if (p.protocol.startsWith("socks") && p.username) {
+      res.writeHead(400);
+      res.end(
+        JSON.stringify({
+          status: "error",
+          message: `Chromium cannot authenticate SOCKS proxies: ${maskProxy(p)}`,
+        }),
+      );
+      return;
+    }
+    const max = Number(raw.maxIdentities);
+    if (Number.isInteger(max) && max > 0) p.maxIdentities = max;
+    parsed.push(p);
+  }
+
+  proxiesManaged = true;
+  const removed = new Set(proxyPool.replace(parsed));
+  recomputePoolSize();
+  initFailStreak = 0;
+  initBackoffUntil = 0;
+  let retired = 0;
+  for (const idn of [...identities]) {
+    if (idn.proxy && removed.has(proxyKey(idn.proxy))) {
+      await destroyIdentity(idn);
+      retired++;
+    }
+  }
+  console.log(
+    `[Server] Proxy list replaced: ${parsed.length} prox${parsed.length === 1 ? "y" : "ies"}, ${removed.size} removed, ${retired} identities retired, pool size ${IDENTITY_POOL_SIZE}`,
+  );
+  if (parsed.length) {
+    warmPool().catch((e) =>
+      console.error("[Server] Warm-up after proxy swap failed:", e.message),
+    );
+  }
+  res.writeHead(200);
+  res.end(
+    JSON.stringify({
+      status: "ok",
+      proxies: proxyPool.stats(),
+      removed: removed.size,
+      retired,
+      poolSize: IDENTITY_POOL_SIZE,
+    }),
+  );
 }
 
 // Create server

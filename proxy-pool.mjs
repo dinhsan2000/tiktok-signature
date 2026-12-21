@@ -339,6 +339,11 @@ export function loadProxyConfig(env = process.env, cwd = process.cwd()) {
 
 /**
  * Tracks which identities use which proxy and benches failing proxies.
+ *
+ * A proxy may carry its own `maxIdentities` (from the controller's DB);
+ * otherwise the pool-wide maxPerProxy applies. A proxy marked dead (e.g. its
+ * credentials were refused with 407) is never handed out again until the
+ * list is replaced — unlike a bench, which only lowers its priority.
  */
 export class ProxyPool {
   /**
@@ -349,14 +354,26 @@ export class ProxyPool {
     this.penaltyMs = opts.penaltyMs ?? DEFAULT_PENALTY_MS;
     this.maxPerProxy = Math.max(1, opts.maxPerProxy ?? 1);
     this.now = opts.now || Date.now;
-    this.entries = proxies.map((proxy) => ({
+    this.entries = proxies.map((proxy) => this.#entry(proxy));
+  }
+
+  #entry(proxy) {
+    return {
       proxy,
       key: proxyKey(proxy),
       inUse: 0,
       failures: 0,
       penalizedUntil: 0,
       lastPickedAt: 0,
-    }));
+      dead: false,
+      lastError: null,
+      counters: { initOk: 0, initFail: 0, fetchOk: 0, fetchFail: 0, waf: 0 },
+    };
+  }
+
+  #max(e) {
+    const m = Number(e.proxy.maxIdentities);
+    return Number.isInteger(m) && m > 0 ? m : this.maxPerProxy;
   }
 
   get size() {
@@ -367,34 +384,70 @@ export class ProxyPool {
     return this.entries.length > 0;
   }
 
-  /** Identity slots the pool can fill: proxies × identities-per-proxy. */
+  /** Proxies that can still be handed out (not marked dead). */
+  get usableCount() {
+    return this.entries.filter((e) => !e.dead).length;
+  }
+
+  /** Identity slots the pool can fill on live proxies. */
   get capacity() {
-    return this.entries.length * this.maxPerProxy;
+    return this.entries
+      .filter((e) => !e.dead)
+      .reduce((a, e) => a + this.#max(e), 0);
   }
 
   /**
-   * Reserve a proxy for a new identity, never putting more than maxPerProxy
+   * Swap in a new proxy list while running. Proxies present in both lists keep
+   * their state (identities in use, bench, counters); their dead flag is
+   * cleared because the controller re-checked them before sending. Returns
+   * the keys that were dropped, so the server can retire identities still
+   * pinned to them.
+   */
+  replace(proxies) {
+    const old = new Map(this.entries.map((e) => [e.key, e]));
+    const next = [];
+    for (const p of proxies) {
+      const key = proxyKey(p);
+      const e = old.get(key);
+      if (e) {
+        e.proxy = p; // maxIdentities may have changed
+        e.dead = false;
+        e.lastError = null;
+        old.delete(key);
+        next.push(e);
+      } else {
+        next.push(this.#entry(p));
+      }
+    }
+    this.entries = next;
+    return [...old.keys()];
+  }
+
+  /**
+   * Reserve a proxy for a new identity, never putting more than its max
    * live identities on one IP while a slot exists anywhere:
    *   1. a healthy proxy with a free slot (least loaded, least recently picked);
    *   2. else a benched proxy with a free slot (penalty ending first) — reusing
    *      a benched IP beats doubling up two live identities on a healthy one;
    *   3. else (every slot taken, i.e. more identities than capacity) the least
    *      loaded proxy, healthy first.
-   * @returns {object|null} the proxy, or null when the pool is empty
+   * Dead proxies are skipped entirely.
+   * @returns {object|null} the proxy, or null when no live proxy is left
    */
   acquire() {
-    if (!this.entries.length) return null;
+    const live = this.entries.filter((e) => !e.dead);
+    if (!live.length) return null;
     const now = this.now();
     const healthy = (e) => e.penalizedUntil <= now;
-    const free = (e) => e.inUse < this.maxPerProxy;
+    const free = (e) => e.inUse < this.#max(e);
     const byLoad = (a, b) =>
       b.inUse < a.inUse ||
       (b.inUse === a.inUse && b.lastPickedAt < a.lastPickedAt)
         ? b
         : a;
 
-    const healthyFree = this.entries.filter((e) => healthy(e) && free(e));
-    const benchedFree = this.entries.filter((e) => !healthy(e) && free(e));
+    const healthyFree = live.filter((e) => healthy(e) && free(e));
+    const benchedFree = live.filter((e) => !healthy(e) && free(e));
     let pick;
     if (healthyFree.length) {
       pick = healthyFree.reduce(byLoad);
@@ -403,8 +456,8 @@ export class ProxyPool {
         b.penalizedUntil < a.penalizedUntil ? b : a,
       );
     } else {
-      const healthyAll = this.entries.filter(healthy);
-      pick = (healthyAll.length ? healthyAll : this.entries).reduce(byLoad);
+      const healthyAll = live.filter(healthy);
+      pick = (healthyAll.length ? healthyAll : live).reduce(byLoad);
     }
     pick.inUse++;
     pick.lastPickedAt = now;
@@ -422,8 +475,29 @@ export class ProxyPool {
     const e = this.#find(proxy);
     if (!e) return;
     e.failures++;
+    if (reason) e.lastError = reason;
     if (this.penaltyMs > 0) e.penalizedUntil = this.now() + this.penaltyMs;
     return { proxy: maskProxy(e.proxy), reason, until: e.penalizedUntil };
+  }
+
+  /** Never hand this proxy out again (until replace()). Returns true on the transition. */
+  markDead(proxy, reason) {
+    const e = this.#find(proxy);
+    if (!e) return false;
+    const was = e.dead;
+    e.dead = true;
+    e.lastError = reason;
+    return !was;
+  }
+
+  isDead(proxy) {
+    return !!this.#find(proxy)?.dead;
+  }
+
+  /** Count an outcome (initOk/initFail/fetchOk/fetchFail/waf) for /health. */
+  record(proxy, kind) {
+    const e = this.#find(proxy);
+    if (e && kind in e.counters) e.counters[kind]++;
   }
 
   /** A successful identity start clears the failure streak. */
@@ -436,11 +510,17 @@ export class ProxyPool {
     const now = this.now();
     return this.entries.map((e) => ({
       proxy: maskProxy(e.proxy),
+      host: e.proxy.host,
+      port: e.proxy.port,
       identities: e.inUse,
+      maxIdentities: this.#max(e),
       failures: e.failures,
       penalized: e.penalizedUntil > now,
       penaltyRemainingSec:
         e.penalizedUntil > now ? Math.ceil((e.penalizedUntil - now) / 1000) : 0,
+      dead: e.dead,
+      lastError: e.lastError,
+      counters: { ...e.counters },
     }));
   }
 

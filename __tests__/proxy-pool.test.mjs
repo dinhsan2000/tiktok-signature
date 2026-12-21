@@ -8,6 +8,7 @@ import path from "path";
 import {
   ProxyConfigError,
   ProxyPool,
+  proxyKey,
   loadProxiesFromEnv,
   loadProxyConfig,
   maskProxy,
@@ -393,5 +394,63 @@ describe("ProxyPool", () => {
     const pool = new ProxyPool([]);
     expect(pool.enabled).toBe(false);
     expect(pool.acquire()).toBeNull();
+  });
+
+  const P = (host, extra = {}) => ({
+    protocol: "http",
+    host,
+    port: 8000,
+    username: "",
+    password: "",
+    ...extra,
+  });
+
+  test("dead proxies are never handed out; all dead → null", () => {
+    const a = P("10.0.0.1");
+    const b = P("10.0.0.2");
+    const pool = new ProxyPool([a, b], { maxPerProxy: 1 });
+    expect(pool.markDead(a, "auth_407")).toBe(true);
+    expect(pool.markDead(a, "auth_407")).toBe(false); // only the transition counts
+    expect(pool.acquire().host).toBe("10.0.0.2");
+    expect(pool.acquire().host).toBe("10.0.0.2"); // over capacity still skips the dead one
+    pool.markDead(b, "auth_407");
+    expect(pool.acquire()).toBeNull();
+    expect(pool.usableCount).toBe(0);
+    expect(pool.capacity).toBe(0);
+  });
+
+  test("replace keeps state of surviving proxies and reports removed keys", () => {
+    const a = P("10.0.0.1");
+    const b = P("10.0.0.2");
+    const pool = new ProxyPool([a, b], { maxPerProxy: 1 });
+    pool.acquire();
+    pool.markDead(b, "auth_407");
+    const removed = pool.replace([a, P("10.0.0.3", { maxIdentities: 3 })]);
+    expect(removed).toEqual([proxyKey(b)]);
+    const st = pool.stats();
+    expect(st.map((x) => x.host)).toEqual(["10.0.0.1", "10.0.0.3"]);
+    expect(st[0].identities).toBe(1); // in-use slot survived
+    expect(st[1].maxIdentities).toBe(3);
+    expect(pool.capacity).toBe(4);
+  });
+
+  test("per-proxy maxIdentities caps the slots of that proxy", () => {
+    const pool = new ProxyPool(
+      [P("10.0.0.1", { maxIdentities: 2 }), P("10.0.0.2")],
+      { maxPerProxy: 1 },
+    );
+    const hosts = [pool.acquire(), pool.acquire(), pool.acquire()]
+      .map((p) => p.host)
+      .sort();
+    expect(hosts).toEqual(["10.0.0.1", "10.0.0.1", "10.0.0.2"]);
+  });
+
+  test("record counts outcomes per proxy", () => {
+    const a = P("10.0.0.1");
+    const pool = new ProxyPool([a]);
+    pool.record(a, "initFail");
+    pool.record(a, "fetchOk");
+    pool.record(a, "bogus");
+    expect(pool.stats()[0].counters).toMatchObject({ initFail: 1, fetchOk: 1 });
   });
 });
