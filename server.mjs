@@ -1802,6 +1802,7 @@ async function handlePutProxies(req, res) {
 // LIVE rooms (loopback only — the controller is tiktok-api on the same host):
 //   POST /live/start  { uniqueId }        → room view (socket already open)
 //   GET  /live/frames?id=&after=&limit=   → { ...view, frames:[{seq,t,b64}] }, acks <= after
+//   POST /live/ticket { uniqueId, avoid?: [proxyKey] } → signed socket URL + cookies + proxy (tab closed)
 //   POST /live/stop   { id }
 //   GET  /live                            → rooms[]
 const liveRooms = createLiveRooms({
@@ -1840,6 +1841,9 @@ async function handleLive(req, res, url) {
       req.method === "POST" ? JSON.parse((await readBody(req)) || "{}") : {};
     if (url.pathname === "/live/start" && req.method === "POST") {
       return send(200, { status: "ok", room: await liveRooms.start(body) });
+    }
+    if (url.pathname === "/live/ticket" && req.method === "POST") {
+      return send(200, { status: "ok", ticket: await liveRooms.ticket(body) });
     }
     if (url.pathname === "/live/stop" && req.method === "POST") {
       return send(200, {

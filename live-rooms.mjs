@@ -8,6 +8,13 @@
 // (picked by fewest rooms), separate from the signing identities, so a room
 // never holds an identity slot. Video, images and fonts are blocked: a room
 // then costs ~200 KB/min of frames instead of a video stream.
+//
+// Tickets (the default LIVE mode, measured 22/12/2026): the same tab is opened
+// only until TikTok's page builds the signed Webcast socket URL — the
+// WebSocket constructor is patched so the browser never connects — then the
+// context is closed and the URL + cookies + proxy are handed to the
+// controller, which holds the socket itself from Node (~5 s of Chrome per
+// session instead of a tab for hours). Cold ticket p50 5.0 s / p90 8.9 s.
 
 import { randomUUID } from "crypto";
 import { proxyKey, proxyServerArg, maskProxy } from "./proxy-pool.mjs";
@@ -18,6 +25,27 @@ const MAX_BUFFERED = Number(process.env.LIVE_MAX_BUFFERED_FRAMES) || 20_000;
 // No frame for this long while the page is up → reload it once (a socket the
 // page gave up on without reconnecting).
 const STALL_RELOAD_MS = Number(process.env.LIVE_STALL_RELOAD_MS) || 120_000;
+const TICKET_TIMEOUT_MS = Number(process.env.LIVE_TICKET_TIMEOUT_MS) || 30_000;
+const TICKET_CONCURRENCY = Number(process.env.LIVE_TICKET_CONCURRENCY) || 4;
+const WEBCAST_WS_RE = /webcast[^/]*\.tiktok\.com\/webcast\/im\//;
+
+// Runs in the page before TikTok's JS: remember the first Webcast socket URL
+// and hand the page a dead socket instead, so nothing reaches TikTok.
+function patchWebSocket() {
+  const Orig = window.WebSocket;
+  window.__liveWs = null;
+  function Patched(url, protocols) {
+    if (/webcast[^/]*\.tiktok\.com\/webcast\/im\//.test(String(url))) {
+      if (!window.__liveWs) window.__liveWs = String(url);
+      return new Orig("ws://127.0.0.1:9/blocked");
+    }
+    return protocols === undefined ? new Orig(url) : new Orig(url, protocols);
+  }
+  Patched.prototype = Orig.prototype;
+  for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"])
+    Patched[k] = Orig[k];
+  window.WebSocket = Patched;
+}
 const BLOCK_RE =
   /\.flv|\.m3u8|\.mp4|\.ts(\?|$)|pull-[^/]*\.tiktokcdn|\/stream-/;
 
@@ -37,9 +65,14 @@ export function createLiveRooms(deps) {
   /** @type {Map<string, Room>} */
   const rooms = new Map();
 
-  function pickProxy() {
+  let ticketsRunning = 0;
+  const ticketQueue = [];
+
+  function pickProxy(avoid = []) {
     const now = Date.now();
-    const live = deps.proxyPool.entries.filter((e) => !e.dead);
+    const all = deps.proxyPool.entries.filter((e) => !e.dead);
+    const preferred = all.filter((e) => !avoid.includes(e.key));
+    const live = preferred.length ? preferred : all;
     if (!live.length) return null;
     const load = (e) =>
       [...rooms.values()].filter((r) => r.proxyKey === e.key).length;
@@ -74,6 +107,109 @@ export function createLiveRooms(deps) {
       throw new LiveRoomError("LIVE_OPEN_FAILED", e.message, 502);
     }
     return room.view();
+  }
+
+  /**
+   * Open the LIVE page just long enough to capture the signed socket URL.
+   * → { wsUrl, roomId, cookie, userAgent, proxy:{protocol,host,port,username,password}|null, proxyKey, ms }
+   * (loopback only: carries the proxy credentials).
+   */
+  async function ticket({ uniqueId, avoid = [] }) {
+    const name = String(uniqueId || "")
+      .replace(/^@/, "")
+      .trim();
+    if (!/^[\w.]{1,64}$/.test(name))
+      throw new LiveRoomError("INVALID_UNIQUE_ID", "uniqueId required");
+    const proxy = pickProxy(Array.isArray(avoid) ? avoid : []);
+    if (!proxy && (deps.requireProxy() || deps.proxyPool.enabled)) {
+      throw new LiveRoomError("PROXY_UNAVAILABLE", "no live proxy", 503);
+    }
+    if (ticketsRunning >= TICKET_CONCURRENCY)
+      await new Promise((r) => ticketQueue.push(r));
+    ticketsRunning++;
+    const t0 = Date.now();
+    let context = null;
+    try {
+      const browser = await deps.ensureBrowser();
+      context = await browser.createBrowserContext(
+        proxy ? { proxyServer: proxyServerArg(proxy) } : {},
+      );
+      const page = await context.newPage();
+      if (proxy?.username)
+        await page.authenticate({
+          username: proxy.username,
+          password: proxy.password,
+        });
+      const userAgent = deps.userAgent();
+      await page.setUserAgent(userAgent);
+      await page.setRequestInterception(true);
+      page.on("request", (r) => {
+        const t = r.resourceType();
+        if (
+          t === "media" ||
+          t === "image" ||
+          t === "font" ||
+          BLOCK_RE.test(r.url())
+        )
+          return r.abort().catch(() => {});
+        r.continue().catch(() => {});
+      });
+      await page.evaluateOnNewDocument(patchWebSocket);
+      await page.goto(
+        `https://www.tiktok.com/@${encodeURIComponent(name)}/live`,
+        {
+          waitUntil: "domcontentloaded",
+          timeout: TICKET_TIMEOUT_MS,
+        },
+      );
+      let wsUrl = null;
+      while (!wsUrl && Date.now() - t0 < TICKET_TIMEOUT_MS) {
+        wsUrl = await page.evaluate(() => window.__liveWs).catch(() => null);
+        if (!wsUrl) await new Promise((r) => setTimeout(r, 100));
+      }
+      if (!wsUrl || !WEBCAST_WS_RE.test(wsUrl)) {
+        throw new LiveRoomError(
+          "LIVE_TICKET_TIMEOUT",
+          `no webcast socket URL within ${TICKET_TIMEOUT_MS / 1000}s (landed ${page.url().slice(0, 80)})`,
+          504,
+        );
+      }
+      const wsOrigin = new URL(wsUrl).origin.replace(/^ws/, "http");
+      const cookies = await page.cookies("https://www.tiktok.com", wsOrigin);
+      const cookie = [
+        ...new Map(
+          cookies.map((c) => [c.name, `${c.name}=${c.value}`]),
+        ).values(),
+      ].join("; ");
+      const ms = Date.now() - t0;
+      console.log(
+        `[Live ticket] @${name} in ${ms}ms${proxy ? ` via ${maskProxy(proxy)}` : ""}`,
+      );
+      return {
+        wsUrl,
+        roomId: new URL(wsUrl).searchParams.get("room_id"),
+        cookie,
+        userAgent,
+        proxy: proxy
+          ? {
+              protocol: proxy.protocol,
+              host: proxy.host,
+              port: proxy.port,
+              username: proxy.username || "",
+              password: proxy.password || "",
+            }
+          : null,
+        proxyKey: proxy ? proxyKey(proxy) : null,
+        ms,
+      };
+    } catch (e) {
+      if (e instanceof LiveRoomError) throw e;
+      throw new LiveRoomError("LIVE_TICKET_FAILED", e.message, 502);
+    } finally {
+      if (context) await context.close().catch(() => {});
+      ticketsRunning--;
+      ticketQueue.shift()?.();
+    }
   }
 
   async function stop(id, reason = "stopped") {
@@ -139,6 +275,7 @@ export function createLiveRooms(deps) {
 
   return {
     start,
+    ticket,
     stop,
     frames,
     onProxiesRemoved,
