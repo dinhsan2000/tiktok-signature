@@ -54,6 +54,7 @@ import {
   proxyKey,
 } from "./proxy-pool.mjs";
 import { probeThrough } from "./proxy-probe.mjs";
+import { createLiveRooms, LiveRoomError } from "./live-rooms.mjs";
 
 // Use stealth plugin with default evasions
 puppeteer.use(StealthPlugin());
@@ -399,6 +400,7 @@ async function ensureBrowser() {
         releaseIdentityProxy(idn);
       }
       identities.length = 0;
+      liveRooms.browserGone();
     });
 
     browser = b;
@@ -1349,6 +1351,8 @@ async function handleRequest(req, res) {
           proxyEnabled: proxyPool.enabled,
           requireProxy: REQUIRE_PROXY || proxiesManaged,
           usableProxies: proxyPool.usableCount,
+          liveRooms: liveRooms.size,
+          liveMaxRooms: liveRooms.maxRooms,
           initFailStreak,
           initBackoffRemainingSec: Math.max(
             0,
@@ -1360,6 +1364,11 @@ async function handleRequest(req, res) {
           userAgent: currentUserAgent,
         }),
       );
+      return;
+    }
+
+    if (url.pathname === "/live" || url.pathname.startsWith("/live/")) {
+      await handleLive(req, res, url);
       return;
     }
 
@@ -1758,6 +1767,7 @@ async function handlePutProxies(req, res) {
 
   proxiesManaged = true;
   const removed = new Set(proxyPool.replace(parsed));
+  await liveRooms.onProxiesRemoved(removed);
   recomputePoolSize();
   initFailStreak = 0;
   initBackoffUntil = 0;
@@ -1788,6 +1798,74 @@ async function handlePutProxies(req, res) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// LIVE rooms (loopback only — the controller is tiktok-api on the same host):
+//   POST /live/start  { uniqueId }        → room view (socket already open)
+//   GET  /live/frames?id=&after=&limit=   → { ...view, frames:[{seq,t,b64}] }, acks <= after
+//   POST /live/stop   { id }
+//   GET  /live                            → rooms[]
+const liveRooms = createLiveRooms({
+  ensureBrowser,
+  proxyPool,
+  requireProxy: () => REQUIRE_PROXY || proxiesManaged,
+  userAgent: () => DEFAULT_UA,
+});
+
+async function handleLive(req, res, url) {
+  const send = (code, body) => {
+    res.writeHead(code);
+    res.end(JSON.stringify(body));
+  };
+  if (!isLoopback(req))
+    return send(403, { status: "error", message: "loopback only" });
+  try {
+    if (url.pathname === "/live" && req.method === "GET") {
+      return send(200, {
+        status: "ok",
+        rooms: liveRooms.list(),
+        maxRooms: liveRooms.maxRooms,
+      });
+    }
+    if (url.pathname === "/live/frames" && req.method === "GET") {
+      const out = liveRooms.frames(
+        url.searchParams.get("id") || "",
+        Number(url.searchParams.get("after")) || 0,
+        Math.min(5000, Number(url.searchParams.get("limit")) || 2000),
+      );
+      return out
+        ? send(200, { status: "ok", ...out })
+        : send(404, { status: "error", code: "ROOM_NOT_FOUND" });
+    }
+    const body =
+      req.method === "POST" ? JSON.parse((await readBody(req)) || "{}") : {};
+    if (url.pathname === "/live/start" && req.method === "POST") {
+      return send(200, { status: "ok", room: await liveRooms.start(body) });
+    }
+    if (url.pathname === "/live/stop" && req.method === "POST") {
+      return send(200, {
+        status: "ok",
+        stopped: await liveRooms.stop(
+          String(body.id || ""),
+          body.reason || "stopped",
+        ),
+      });
+    }
+    return send(404, { status: "error", message: "unknown live route" });
+  } catch (e) {
+    if (e instanceof LiveRoomError)
+      return send(e.http, {
+        status: "error",
+        code: e.code,
+        message: e.message,
+      });
+    return send(500, {
+      status: "error",
+      code: "LIVE_ERROR",
+      message: e.message,
+    });
+  }
+}
+
 // Create server
 const server = http.createServer(handleRequest);
 
@@ -1814,12 +1892,14 @@ server.listen(PORT, () => {
 // Graceful shutdown
 process.on("SIGINT", async () => {
   console.log("\n[Server] Shutting down...");
+  await liveRooms.closeAll();
   await closeBrowser();
   process.exit(0);
 });
 
 process.on("SIGTERM", async () => {
   console.log("\n[Server] Received SIGTERM, shutting down...");
+  await liveRooms.closeAll();
   await closeBrowser();
   process.exit(0);
 });
