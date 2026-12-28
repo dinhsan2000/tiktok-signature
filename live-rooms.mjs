@@ -276,6 +276,7 @@ export function createLiveRooms(deps) {
   return {
     start,
     ticket,
+    pickProxy,
     stop,
     frames,
     onProxiesRemoved,
