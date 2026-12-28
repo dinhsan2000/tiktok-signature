@@ -221,3 +221,4 @@ proxies.txt
 proxies.json
 test-omo-login.mjs
 .omo-login-profiles/
+start-omo-login-signer.bat
