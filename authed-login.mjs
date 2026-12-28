@@ -150,6 +150,10 @@ export function createAuthedLogin(deps) {
 
       // --- email verification
       if (!email || !email_password) throw new AuthedLoginError("LOGIN_NEEDS_CODE", "verify-by-email asked but no email credential", 409);
+      // Log the verify dialog so we can SEE its options (Email / SMS / a "Send
+      // code" button) instead of guessing why no code arrives.
+      const dlgText = await page.evaluate(() => (document.querySelector("[role=dialog]")?.innerText || document.body.innerText || "").slice(0, 400).replace(/\s+/g, " "));
+      console.log(`[Authed login] verify dialog: ${dlgText}`);
       const sentAt = Date.now();
       const clicked = await page.evaluate(() => {
         const el = [...document.querySelectorAll("div,button,li,a")]
