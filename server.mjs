@@ -355,6 +355,57 @@ function getChromePath() {
   return undefined; // Let Puppeteer find it
 }
 
+// A captcha-solver extension (e.g. OMOcaptcha) for the LOGIN flow. Opt-in via
+// CAPTCHA_EXT_DIR / OMOCAPTCHA_DIR = the unpacked folder. It is loaded ONLY into
+// the dedicated login browser (default context), because extensions do NOT run
+// in the incognito contexts the signing/identity path uses.
+function captchaExtDir() {
+  const d = process.env.CAPTCHA_EXT_DIR || process.env.OMOCAPTCHA_DIR;
+  if (!d) return null;
+  try {
+    fs.accessSync(path.join(d, "manifest.json"));
+    return path.resolve(d);
+  } catch {
+    console.warn(`[Server] captcha ext dir set but no manifest.json: ${d}`);
+    return null;
+  }
+}
+
+// A throwaway browser JUST for one login: its own profile, the nick's proxy
+// browser-wide (so the extension — which can't see per-context proxies — still
+// rides the right IP), and the captcha extension in the DEFAULT context where it
+// actually runs. Serialized by the login lock, so one at a time; torn down after.
+const LOGIN_USER_DATA_DIR = path.join(__dirname, ".chrome-login-profile");
+async function launchLoginBrowser(px) {
+  const extDir = captchaExtDir();
+  const args = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-gpu",
+    "--window-size=1366,900",
+    "--no-first-run",
+    "--no-default-browser-check",
+  ];
+  if (px) args.push(`--proxy-server=${proxyServerArg(px)}`);
+  if (extDir) args.push(`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`);
+  try {
+    fs.rmSync(LOGIN_USER_DATA_DIR, { recursive: true, force: true });
+  } catch {
+    /* no stale profile */
+  }
+  const b = await puppeteer.launch({
+    headless: HEADLESS ? "new" : false,
+    executablePath: getChromePath(),
+    args,
+    userDataDir: LOGIN_USER_DATA_DIR,
+    ignoreDefaultArgs: ["--enable-automation"],
+  });
+  if (extDir) console.log(`[Server] Login browser with captcha extension: ${extDir}`);
+  return { browser: b, extension: !!extDir };
+}
+
 async function ensureBrowser() {
   if (browser && browser.connected) return browser;
   if (browserLaunch) return browserLaunch;
@@ -1839,6 +1890,7 @@ const authedPages = createAuthedPages({
 
 const authedLogin = createAuthedLogin({
   ensureBrowser,
+  launchLoginBrowser,
   pickProxy: () => liveRooms.pickProxy(),
   requireProxy: () => REQUIRE_PROXY || proxiesManaged,
   userAgent: () => DEFAULT_UA,

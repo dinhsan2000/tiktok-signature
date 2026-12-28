@@ -28,6 +28,11 @@ export class AuthedLoginError extends Error {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** A captcha-solver extension is configured → use the dedicated login browser. */
+function captchaExtEnabled() {
+  return !!(process.env.CAPTCHA_EXT_DIR || process.env.OMOCAPTCHA_DIR);
+}
+
 /** mail.tm: newest 6-digit code from a mail created after `after`. null if none yet. */
 async function mailtmCode(email, password, after) {
   let token;
@@ -80,10 +85,20 @@ export function createAuthedLogin(deps) {
     running++;
     const t0 = Date.now();
     let context = null;
+    let loginBrowser = null; // dedicated browser (extension path) — closed in finally
     try {
-      const browser = await deps.ensureBrowser();
-      context = await browser.createBrowserContext(px ? { proxyServer: proxyServerArg(px) } : {});
-      const page = await context.newPage();
+      let page;
+      if (deps.launchLoginBrowser && captchaExtEnabled()) {
+        // Default context + captcha extension + the nick's proxy browser-wide.
+        const { browser } = await deps.launchLoginBrowser(px);
+        loginBrowser = browser;
+        page = await browser.newPage();
+      } else {
+        // No extension configured → the shared signer browser, incognito context.
+        const browser = await deps.ensureBrowser();
+        context = await browser.createBrowserContext(px ? { proxyServer: proxyServerArg(px) } : {});
+        page = await context.newPage();
+      }
       if (px?.username) await page.authenticate({ username: px.username, password: px.password });
       await page.setUserAgent(deps.userAgent());
       await page.setViewport({ width: 1366, height: 900 });
@@ -169,6 +184,7 @@ export function createAuthedLogin(deps) {
       throw new AuthedLoginError(timeout ? "LOGIN_TIMEOUT" : "LOGIN_FAILED", e.message, timeout ? 504 : 502);
     } finally {
       if (context) await context.close().catch(() => {});
+      if (loginBrowser) await loginBrowser.close().catch(() => {});
       running--;
     }
   }
