@@ -205,21 +205,43 @@ export function createAuthedLogin(deps) {
         })
       ).asElement();
       if (!codeEl) throw new AuthedLoginError("LOGIN_FAILED", "code input not found", 502);
-      // ElementHandle.type focuses the element first (reliable) and sends trusted
-      // keystrokes (React's onChange fires). Verify, and retry once if it didn't land.
-      const typeCode = async () => {
+      // Enter the code. First try trusted keystrokes (React-friendly); if they
+      // don't land — the captcha extension's content script intercepts keyboard
+      // events on tiktok.com — fall back to React's native value setter + an input
+      // event, which React's onChange still sees and no key hook can block.
+      const typeKeys = async () => {
         await codeEl.click({ clickCount: 3 }).catch(() => {});
         await page.keyboard.press("Backspace").catch(() => {});
         await codeEl.type(code, { delay: 160 });
         await sleep(400);
         return page.evaluate((el) => (el.value || "").length, codeEl);
       };
-      let len = await typeCode();
+      const setNative = async () =>
+        page.evaluate(
+          (el, val) => {
+            const setter =
+              Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value")?.set ||
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+            el.focus();
+            setter.call(el, "");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            setter.call(el, val);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+            el.blur();
+            return (el.value || "").length;
+          },
+          codeEl,
+          code,
+        );
+      let len = await typeKeys();
+      if (len !== code.length) len = await setNative();
       if (len !== code.length) {
-        await codeEl.focus().catch(() => {});
-        len = await typeCode();
+        await sleep(400);
+        len = await setNative();
       }
       if (len !== code.length) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
+      console.log(`[Authed login] mã đã nhập (len ${len})`);
 
       const submit = (
         await page.evaluateHandle(() =>
