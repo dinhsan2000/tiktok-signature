@@ -256,6 +256,11 @@ export function createAuthedLogin(deps) {
       if (len !== code.length) len = await setNative();
       if (len !== code.length) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
       console.log(`[Authed login] mã đã nhập (len ${len})`);
+      const shot = async (tag) => {
+        if (process.env.LOGIN_DEBUG_SHOT !== "1") return;
+        await page.screenshot({ path: `/tmp/login-${tag}.png`, type: "png" }).catch((e) => console.warn(`[shot] ${tag}: ${e.message}`));
+      };
+      await shot("after-code");
 
       const submit = (
         await page.evaluateHandle(() =>
@@ -278,6 +283,7 @@ export function createAuthedLogin(deps) {
         return { text: (scope.innerText || "").slice(0, 220).replace(/\s+/g, " "), inVal: (inp?.value || "").length, nextDisabled: btn ? btn.disabled : null };
       });
       console.log(`[Authed login] sau Next (found=${!!submit}): ${JSON.stringify(postSubmit)}`);
+      await shot("after-next");
 
       const after = await waitOutcome(page, LOGIN_TIMEOUT_MS / 2);
       if (after === "sessionid") return await finish(page, px, t0);
