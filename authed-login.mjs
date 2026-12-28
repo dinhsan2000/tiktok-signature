@@ -209,12 +209,22 @@ export function createAuthedLogin(deps) {
       // don't land — the captcha extension's content script intercepts keyboard
       // events on tiktok.com — fall back to React's native value setter + an input
       // event, which React's onChange still sees and no key hook can block.
-      const typeKeys = async () => {
+      const clearInput = async () => {
         await codeEl.click({ clickCount: 3 }).catch(() => {});
         await page.keyboard.press("Backspace").catch(() => {});
+      };
+      // Real keystrokes (keydown→input→keyup) drive React's onChange exactly like a
+      // user — this is what actually makes the "Next" submit work. Only if they
+      // don't land (a key hook swallowing keydown) fall back to insertText.
+      const typeRealKeys = async () => {
+        await clearInput();
+        await codeEl.type(code, { delay: 150 });
+        await sleep(400);
+        return page.evaluate((el) => (el.value || "").length, codeEl);
+      };
+      const typeInsert = async () => {
+        await clearInput();
         await codeEl.focus().catch(() => {});
-        // sendCharacter uses CDP Input.insertText → a trusted `input` event React
-        // accepts, and NOT a keydown the extension's key hook can swallow.
         for (const ch of code) {
           await page.keyboard.sendCharacter(ch);
           await sleep(70);
@@ -240,12 +250,9 @@ export function createAuthedLogin(deps) {
           codeEl,
           code,
         );
-      let len = await typeKeys();
+      let len = await typeRealKeys();
+      if (len !== code.length) len = await typeInsert();
       if (len !== code.length) len = await setNative();
-      if (len !== code.length) {
-        await sleep(400);
-        len = await setNative();
-      }
       if (len !== code.length) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
       console.log(`[Authed login] mã đã nhập (len ${len})`);
 
