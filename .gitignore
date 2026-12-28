@@ -219,3 +219,5 @@ docker-compose.override.yml
 # Proxy lists (PROXY_FILE) carry credentials
 proxies.txt
 proxies.json
+test-omo-login.mjs
+.omo-login-profiles/
