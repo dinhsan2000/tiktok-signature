@@ -166,7 +166,26 @@ export function createAuthedLogin(deps) {
         return false;
       });
       if (!clicked) throw new AuthedLoginError("LOGIN_FAILED", "email verify option not found", 502);
-      await sleep(3000);
+      await sleep(2000);
+
+      // After choosing Email, TikTok often shows a "Send code" button that must be
+      // clicked to actually dispatch the code — click it, else no new mail arrives.
+      const sent = await page.evaluate(() => {
+        const scope = document.querySelector("[role=dialog]") || document.body;
+        const btn = [...scope.querySelectorAll("button, [role=button], div")]
+          .find((b) => b.offsetParent && !b.disabled && /^\s*(send( code)?|gửi( mã)?|get code)\s*$/i.test((b.innerText || "").trim()));
+        if (btn) { btn.click(); return (btn.innerText || "").trim(); }
+        return "";
+      });
+      // Diagnostics: show the code-entry screen's inputs + buttons once.
+      const diag = await page.evaluate(() => {
+        const scope = document.querySelector("[role=dialog]") || document.body;
+        const inps = [...scope.querySelectorAll("input")].map((i) => ({ t: i.type, ml: i.getAttribute("maxlength"), ph: i.placeholder, al: i.getAttribute("aria-label"), vis: !!i.offsetParent }));
+        const btns = [...scope.querySelectorAll("button")].filter((b) => b.offsetParent).map((b) => (b.innerText || "").trim().slice(0, 24));
+        return { inps, btns, text: (scope.innerText || "").slice(0, 200).replace(/\s+/g, " ") };
+      });
+      console.log(`[Authed login] after Email${sent ? ` (bấm "${sent}")` : ""}: ${JSON.stringify(diag)}`);
+      if (sent) await sleep(1500);
 
       const { code, error } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
       if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
