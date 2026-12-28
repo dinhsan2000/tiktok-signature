@@ -59,14 +59,24 @@ async function mailtmCode(email, password, after, base = MAILTM) {
     return { error: `mail token: ${e.message}` };
   }
   if (!token) return { error: "mail token empty" };
+  const auth = { Authorization: `Bearer ${token}` };
+  const codeIn = (s) => (String(s || "").match(/\b(\d{6})\b/) || [])[1];
   for (let i = 0; i < MAIL_POLL_TRIES; i++) {
     await sleep(MAIL_POLL_MS);
     try {
-      const list = (await (await fetch(`${base}/messages`, { headers: { Authorization: `Bearer ${token}` } })).json())["hydra:member"] || [];
-      const hit = list
-        .filter((m) => Date.parse(m.createdAt) > after && /\b\d{6}\b/.test(m.subject || ""))
-        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-      if (hit) return { code: hit.subject.match(/\b(\d{6})\b/)[1] };
+      const list = ((await (await fetch(`${base}/messages`, { headers: auth })).json())["hydra:member"] || [])
+        .filter((m) => Date.parse(m.createdAt) > after)
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      for (const m of list) {
+        // The code is usually in the subject, sometimes only in the body preview
+        // (intro) or the full message text — check all three, newest mail first.
+        let code = codeIn(m.subject) || codeIn(m.intro);
+        if (!code) {
+          const full = await (await fetch(`${base}/messages/${m.id}`, { headers: auth })).json().catch(() => null);
+          code = codeIn(full?.text) || codeIn((full?.html || []).join ? full.html.join(" ") : full?.html);
+        }
+        if (code) return { code };
+      }
     } catch {
       /* transient — keep polling */
     }
