@@ -264,11 +264,12 @@ export function createAuthedLogin(deps) {
           ),
         )
       ).asElement();
-      if (submit) await submit.click();
-      else {
-        await codeEl.focus();
-        await page.keyboard.press("Enter");
-      }
+      // Submit: press Enter in the field (some React forms only accept a real
+      // keyboard submit, not a programmatic button click), then also click Next.
+      await codeEl.focus().catch(() => {});
+      await page.keyboard.press("Enter").catch(() => {});
+      await sleep(1200);
+      if (submit) await submit.click().catch(() => {});
       await sleep(5000);
       const postSubmit = await page.evaluate(() => {
         const scope = document.querySelector("[role=dialog]") || document.body;
