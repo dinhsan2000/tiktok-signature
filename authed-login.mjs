@@ -157,18 +157,36 @@ export function createAuthedLogin(deps) {
       const { code, error } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
       if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
 
+      // Scope the search to the verify dialog so an input injected by the captcha
+      // extension can't be picked; prefer a code-labelled input, else the first
+      // usable text/number input in the dialog.
       const codeEl = (
-        await page.evaluateHandle(() =>
-          [...document.querySelectorAll("input")].find((i) => i.offsetParent && /digit|code/i.test(i.placeholder || "")),
-        )
+        await page.evaluateHandle(() => {
+          const scope = document.querySelector("[role=dialog]") || document.body;
+          const inps = [...scope.querySelectorAll("input")].filter((i) => i.offsetParent && !i.disabled && !i.readOnly);
+          return (
+            inps.find((i) => /digit|code|mã|otp/i.test((i.placeholder || "") + (i.getAttribute("aria-label") || ""))) ||
+            inps.find((i) => ["text", "tel", "number", ""].includes(i.type)) ||
+            null
+          );
+        })
       ).asElement();
       if (!codeEl) throw new AuthedLoginError("LOGIN_FAILED", "code input not found", 502);
-      await codeEl.click({ clickCount: 3 });
-      await page.keyboard.press("Backspace");
-      await page.keyboard.type(code, { delay: 180 });
-      await sleep(500);
-      const len = await page.evaluate((el) => (el.value || "").length, codeEl);
-      if (len !== 6) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
+      // ElementHandle.type focuses the element first (reliable) and sends trusted
+      // keystrokes (React's onChange fires). Verify, and retry once if it didn't land.
+      const typeCode = async () => {
+        await codeEl.click({ clickCount: 3 }).catch(() => {});
+        await page.keyboard.press("Backspace").catch(() => {});
+        await codeEl.type(code, { delay: 160 });
+        await sleep(400);
+        return page.evaluate((el) => (el.value || "").length, codeEl);
+      };
+      let len = await typeCode();
+      if (len !== code.length) {
+        await codeEl.focus().catch(() => {});
+        len = await typeCode();
+      }
+      if (len !== code.length) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
 
       const submit = (
         await page.evaluateHandle(() =>
