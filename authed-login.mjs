@@ -75,7 +75,7 @@ async function mailtmCode(email, password, after, base = MAILTM) {
           const full = await (await fetch(`${base}/messages/${m.id}`, { headers: auth })).json().catch(() => null);
           code = codeIn(full?.text) || codeIn((full?.html || []).join ? full.html.join(" ") : full?.html);
         }
-        if (code) return { code };
+        if (code) return { code, subject: m.subject, createdAt: m.createdAt };
       }
     } catch {
       /* transient — keep polling */
@@ -187,8 +187,9 @@ export function createAuthedLogin(deps) {
       console.log(`[Authed login] after Email${sent ? ` (bấm "${sent}")` : ""}: ${JSON.stringify(diag)}`);
       if (sent) await sleep(1500);
 
-      const { code, error } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
+      const { code, error, subject, createdAt } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
       if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
+      console.log(`[Authed login] mã=${code} từ mail "${subject}" (${createdAt}); sentAt=${new Date(sentAt).toISOString()}`);
 
       // Scope the search to the verify dialog so an input injected by the captcha
       // extension can't be picked; prefer a code-labelled input, else the first
@@ -268,7 +269,7 @@ export function createAuthedLogin(deps) {
         await codeEl.focus();
         await page.keyboard.press("Enter");
       }
-      await sleep(2500);
+      await sleep(5000);
       const postSubmit = await page.evaluate(() => {
         const scope = document.querySelector("[role=dialog]") || document.body;
         const inp = scope.querySelector("input");
