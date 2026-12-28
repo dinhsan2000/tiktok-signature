@@ -44,6 +44,12 @@ function captchaExtEnabled() {
   return !!(process.env.CAPTCHA_EXT_DIR || process.env.OMOCAPTCHA_DIR);
 }
 
+// Login via OMOBrowser (anti-detect build) instead of plain Chrome — the only
+// path that gets past TikTok's silent block on automated logins.
+function loginEngineOmo() {
+  return process.env.LOGIN_ENGINE === "omo";
+}
+
 /** mail.tm API (base per `mailBase`): newest 6-digit code from a mail created after `after`. */
 async function mailtmCode(email, password, after, base = MAILTM) {
   let token;
@@ -109,9 +115,11 @@ export function createAuthedLogin(deps) {
     let loginBrowser = null; // dedicated browser (extension path) — closed in finally
     try {
       let page;
-      if (deps.launchLoginBrowser && captchaExtEnabled()) {
-        // Default context + captcha extension + the nick's proxy browser-wide.
-        const { browser } = await deps.launchLoginBrowser(px);
+      const omo = loginEngineOmo();
+      if (deps.launchLoginBrowser && (captchaExtEnabled() || omo)) {
+        // Dedicated browser (default context) with the nick's proxy browser-wide:
+        // OMOBrowser (anti-detect) when LOGIN_ENGINE=omo, else Chrome + captcha ext.
+        const { browser } = await deps.launchLoginBrowser(px, username);
         loginBrowser = browser;
         page = await browser.newPage();
       } else {
@@ -121,7 +129,9 @@ export function createAuthedLogin(deps) {
         page = await context.newPage();
       }
       if (px?.username) await page.authenticate({ username: px.username, password: px.password });
-      await page.setUserAgent(deps.userAgent());
+      // OMO sets its own coherent fingerprint UA at the binary level — don't
+      // override it from CDP (that would desync the identity OMO presents).
+      if (!omo) await page.setUserAgent(deps.userAgent());
       await page.setViewport({ width: 1366, height: 900 });
 
       await page.goto("https://www.tiktok.com/login/phone-or-email/email", { waitUntil: "domcontentloaded", timeout: 60_000 });

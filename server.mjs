@@ -42,6 +42,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import puppeteer from "puppeteer-extra";
+import puppeteerPlain from "puppeteer"; // OMO login: let OMO own the spoofing, no stealth plugin
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
 import { encode as encodeXGnarly } from "./xgnarly.mjs";
 import {
@@ -376,7 +377,8 @@ function captchaExtDir() {
 // rides the right IP), and the captcha extension in the DEFAULT context where it
 // actually runs. Serialized by the login lock, so one at a time; torn down after.
 const LOGIN_USER_DATA_DIR = path.join(__dirname, ".chrome-login-profile");
-async function launchLoginBrowser(px) {
+async function launchLoginBrowser(px, username) {
+  if (process.env.LOGIN_ENGINE === "omo") return launchOmoLoginBrowser(px, username);
   const extDir = captchaExtDir();
   const args = [
     "--no-sandbox",
@@ -404,6 +406,41 @@ async function launchLoginBrowser(px) {
   });
   if (extDir) console.log(`[Server] Login browser with captcha extension: ${extDir}`);
   return { browser: b, extension: !!extDir };
+}
+
+// OMOBrowser (anti-detect Chrome) for login — gets past TikTok's silent block on
+// automated logins. Per-nick userDataDir = a stable spoofed device (OMO auto-seeds
+// from the profile path). Proxy creds go INLINE in --proxy-server (OMO authenticates
+// it internally); --omo-country matches timezone/geo/WebRTC to the proxy (PRO).
+function omoFingerprintUA() {
+  if (process.env.OMO_USER_AGENT) return process.env.OMO_USER_AGENT;
+  const major = (process.env.CHROME_VERSION || "158").split(".")[0];
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+async function launchOmoLoginBrowser(px, username) {
+  const dir = process.env.OMO_BROWSER_DIR || "D:/Browser_158_1.0.5";
+  const exe = path.join(dir, process.platform === "win32" ? "chrome.exe" : "chrome");
+  if (!fs.existsSync(exe)) throw new AuthedLoginError("LOGIN_FAILED", `OMOBrowser not found: ${exe}`, 500);
+  const safe = String(username || "default").replace(/[^\w.-]/g, "_");
+  const profile = path.join(__dirname, ".omo-login-profiles", safe);
+  fs.mkdirSync(path.dirname(profile), { recursive: true });
+  const args = ["--no-first-run", "--no-default-browser-check", "--window-size=1366,900"];
+  if (px) {
+    const cred = px.username ? `${encodeURIComponent(px.username)}:${encodeURIComponent(px.password)}@` : "";
+    args.push(`--proxy-server=${px.protocol}://${cred}${px.host}:${px.port}`);
+  }
+  const country = process.env.OMO_COUNTRY ?? "VN";
+  if (country) args.push(`--omo-country=${country}`);
+  args.push(`--fingerprint-user-agent=${omoFingerprintUA()}`);
+  const b = await puppeteerPlain.launch({
+    headless: HEADLESS ? "new" : false,
+    executablePath: exe,
+    args,
+    userDataDir: profile,
+    ignoreDefaultArgs: ["--enable-automation"],
+  });
+  console.log(`[Server] Login via OMOBrowser (country=${country}, profile=${safe})`);
+  return { browser: b, extension: false, omo: true };
 }
 
 async function ensureBrowser() {
