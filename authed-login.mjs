@@ -248,6 +248,7 @@ export function createAuthedLogin(deps) {
 /** Poll the page for a terminal login state. */
 async function waitOutcome(page, timeoutMs) {
   const t0 = Date.now();
+  let lastText = "";
   while (Date.now() - t0 < timeoutMs) {
     await sleep(1500);
     const ck = await page.cookies("https://www.tiktok.com");
@@ -255,12 +256,15 @@ async function waitOutcome(page, timeoutMs) {
     const s = await page.evaluate(() => {
       const body = document.body?.innerText || "";
       const dlg = document.querySelector("[role=dialog]")?.innerText || "";
+      const t = dlg + " " + body;
       return {
+        text: t,
         captcha: !!document.querySelector('[id*="captcha" i], .secsdk-captcha-drag-icon, [class*="captcha_verify"]'),
-        verify: /Verify it.?s really you|Verify identity|6-digit code/i.test(dlg + body),
-        throttled: /too many attempts|maximum number of attempts|try again later|Too many login/i.test(dlg + body),
-        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find/i.test(body),
-        badcode: /(incorrect|invalid|wrong).{0,20}code|code.{0,20}(incorrect|expired|invalid)/i.test(dlg + body),
+        // TikTok renders in the proxy's locale — match English AND Vietnamese.
+        verify: /Verify it.?s really you|Verify identity|6-digit code|send (a )?(verification )?code|xác minh|xác nhận danh tính|mã (gồm )?6 (chữ )?số|gửi mã/i.test(t),
+        throttled: /too many attempts|maximum number of attempts|try again later|Too many login|quá nhiều lần|thử lại sau/i.test(t),
+        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find|sai mật khẩu|mật khẩu.{0,20}không đúng|không tìm thấy tài khoản/i.test(t),
+        badcode: /(incorrect|invalid|wrong).{0,20}code|code.{0,20}(incorrect|expired|invalid)|mã.{0,20}(không đúng|không hợp lệ|hết hạn|sai)/i.test(t),
       };
     });
     if (s.captcha) return "captcha";
@@ -268,6 +272,9 @@ async function waitOutcome(page, timeoutMs) {
     if (s.badcode) return "bad_code";
     if (s.badpass) return "bad_password";
     if (s.verify) return "verify";
+    lastText = s.text;
   }
+  // Nothing matched — log what the page actually showed so the state can be added.
+  console.log(`[Authed login] waitOutcome timeout; màn hình: ${(lastText || "").slice(0, 400).replace(/\s+/g, " ")}`);
   return "timeout";
 }
