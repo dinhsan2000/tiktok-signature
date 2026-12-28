@@ -56,6 +56,7 @@ import {
 import { probeThrough } from "./proxy-probe.mjs";
 import { createLiveRooms, LiveRoomError } from "./live-rooms.mjs";
 import { createAuthedPages, AuthedPageError } from "./authed-pages.mjs";
+import { createAuthedLogin, AuthedLoginError } from "./authed-login.mjs";
 
 // Use stealth plugin with default evasions
 puppeteer.use(StealthPlugin());
@@ -1368,6 +1369,10 @@ async function handleRequest(req, res) {
       return;
     }
 
+    if (url.pathname === "/authed/login" && req.method === "POST") {
+      await handleAuthedLogin(req, res);
+      return;
+    }
     if (url.pathname === "/authed/page" && req.method === "POST") {
       await handleAuthed(req, res);
       return;
@@ -1827,6 +1832,33 @@ const authedPages = createAuthedPages({
   requireProxy: () => REQUIRE_PROXY || proxiesManaged,
   userAgent: () => DEFAULT_UA,
 });
+
+const authedLogin = createAuthedLogin({
+  ensureBrowser,
+  pickProxy: () => liveRooms.pickProxy(),
+  requireProxy: () => REQUIRE_PROXY || proxiesManaged,
+  userAgent: () => DEFAULT_UA,
+});
+
+async function handleAuthedLogin(req, res) {
+  const send = (code, body) => {
+    res.writeHead(code);
+    res.end(JSON.stringify(body));
+  };
+  if (!isLoopback(req)) return send(403, { status: "error", message: "loopback only" });
+  let body = {};
+  try {
+    body = JSON.parse((await readBody(req)) || "{}");
+  } catch {
+    return send(400, { status: "error", message: "invalid JSON" });
+  }
+  try {
+    return send(200, { status: "ok", login: await authedLogin.login(body) });
+  } catch (e) {
+    if (e instanceof AuthedLoginError) return send(e.http, { status: "error", code: e.code, message: e.message });
+    return send(500, { status: "error", code: "INTERNAL", message: e.message });
+  }
+}
 
 async function handleAuthed(req, res) {
   const send = (code, body) => {

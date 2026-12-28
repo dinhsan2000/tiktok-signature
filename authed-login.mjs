@@ -1,0 +1,210 @@
+// Re-login a TikTok nick with a headless Chrome when its cookie dies.
+//
+// Flow (researched 28/12/2026):
+//   login/phone-or-email/email → fill username + password → submit.
+//   TikTok almost always then asks "Verify it's really you" (passport
+//   error_code 2135): we click the Email method, poll mail.tm for the fresh
+//   6-digit code, type it (trusted keystrokes so React's onChange fires), submit,
+//   and read the sessionid cookie. No slider captcha was seen on this path.
+//
+//   The e-mail code is fetched from mail.tm (the temp-mail provider the bought
+//   nicks use); a nick on another mail host returns LOGIN_CODE_UNAVAILABLE and
+//   is left for a human. Loopback only — tiktok-api passes the credentials.
+
+import { proxyServerArg, maskProxy, parseProxy } from "./proxy-pool.mjs";
+
+const LOGIN_TIMEOUT_MS = Number(process.env.AUTHED_LOGIN_TIMEOUT_MS) || 150_000;
+const MAIL_POLL_MS = Number(process.env.AUTHED_MAIL_POLL_MS) || 5_000;
+const MAIL_POLL_TRIES = Number(process.env.AUTHED_MAIL_POLL_TRIES) || 24;
+const MAILTM = "https://api.mail.tm";
+
+export class AuthedLoginError extends Error {
+  constructor(code, message, http = 502) {
+    super(message);
+    this.code = code;
+    this.http = http;
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** mail.tm: newest 6-digit code from a mail created after `after`. null if none yet. */
+async function mailtmCode(email, password, after) {
+  let token;
+  try {
+    const r = await fetch(`${MAILTM}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ address: email, password }),
+    });
+    if (!r.ok) return { error: `mail.tm token HTTP ${r.status}` };
+    token = (await r.json()).token;
+  } catch (e) {
+    return { error: `mail.tm token: ${e.message}` };
+  }
+  if (!token) return { error: "mail.tm token empty" };
+  for (let i = 0; i < MAIL_POLL_TRIES; i++) {
+    await sleep(MAIL_POLL_MS);
+    try {
+      const list = (await (await fetch(`${MAILTM}/messages`, { headers: { Authorization: `Bearer ${token}` } })).json())["hydra:member"] || [];
+      const hit = list
+        .filter((m) => Date.parse(m.createdAt) > after && /\b\d{6}\b/.test(m.subject || ""))
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      if (hit) return { code: hit.subject.match(/\b(\d{6})\b/)[1] };
+    } catch {
+      /* transient — keep polling */
+    }
+  }
+  return { error: "no code mail within window" };
+}
+
+export function createAuthedLogin(deps) {
+  let running = 0;
+
+  /**
+   * @param {{ username, password, email?, email_password?, proxy?: object|string }} p
+   * @returns {Promise<{ cookie, uid, unique_id, ms }>}
+   * @throws {AuthedLoginError} LOGIN_BAD_PASSWORD · LOGIN_CAPTCHA · LOGIN_CODE_UNAVAILABLE ·
+   *   LOGIN_NEEDS_CODE · LOGIN_CHECKPOINT · LOGIN_FAILED
+   */
+  async function login({ username, password, email, email_password, proxy }) {
+    if (!username || !password) throw new AuthedLoginError("LOGIN_BAD_INPUT", "username + password required", 400);
+    if (running >= 1) throw new AuthedLoginError("LOGIN_BUSY", "a login is already running", 503);
+    let px = proxy ? parseProxy(proxy) : null;
+    if (proxy && !px) throw new AuthedLoginError("LOGIN_BAD_INPUT", "proxy not understood", 400);
+    if (!px) {
+      px = deps.pickProxy();
+      if (!px && deps.requireProxy()) throw new AuthedLoginError("PROXY_UNAVAILABLE", "no live proxy", 503);
+    }
+
+    running++;
+    const t0 = Date.now();
+    let context = null;
+    try {
+      const browser = await deps.ensureBrowser();
+      context = await browser.createBrowserContext(px ? { proxyServer: proxyServerArg(px) } : {});
+      const page = await context.newPage();
+      if (px?.username) await page.authenticate({ username: px.username, password: px.password });
+      await page.setUserAgent(deps.userAgent());
+      await page.setViewport({ width: 1366, height: 900 });
+
+      await page.goto("https://www.tiktok.com/login/phone-or-email/email", { waitUntil: "domcontentloaded", timeout: 60_000 });
+      await page.waitForSelector('input[name="username"]', { timeout: 20_000 }).catch(() => {});
+      const userEl = await page.$('input[name="username"]');
+      const passEl = await page.$('input[type="password"]');
+      if (!userEl || !passEl) throw new AuthedLoginError("LOGIN_FAILED", "login form not found", 502);
+
+      await userEl.click();
+      await page.keyboard.type(username, { delay: 70 + Math.random() * 60 });
+      await sleep(600);
+      await passEl.click();
+      await page.keyboard.type(password, { delay: 70 + Math.random() * 60 });
+      await sleep(700);
+      const loginBtn = (await page.$('button[data-e2e="login-button"]')) || (await page.$('button[type="submit"]'));
+      if (!loginBtn) throw new AuthedLoginError("LOGIN_FAILED", "login button not found", 502);
+      await loginBtn.click();
+
+      // Wait for one of: sessionid (rare — no verify), verify dialog, a captcha, or an error.
+      const state = await waitOutcome(page, LOGIN_TIMEOUT_MS / 3);
+      if (state === "sessionid") return await finish(page, px, t0);
+      if (state === "captcha") throw new AuthedLoginError("LOGIN_CAPTCHA", "slider/puzzle captcha appeared", 409);
+      if (state === "bad_password") throw new AuthedLoginError("LOGIN_BAD_PASSWORD", "wrong password / account not found", 401);
+      if (state !== "verify") throw new AuthedLoginError("LOGIN_FAILED", `unexpected state "${state}"`, 502);
+
+      // --- email verification
+      if (!email || !email_password) throw new AuthedLoginError("LOGIN_NEEDS_CODE", "verify-by-email asked but no email credential", 409);
+      const sentAt = Date.now();
+      const clicked = await page.evaluate(() => {
+        const el = [...document.querySelectorAll("div,button,li,a")]
+          .reverse()
+          .find((e) => /^\s*Email\b/.test(e.innerText || "") && e.offsetParent && (e.innerText || "").length < 80);
+        if (el) {
+          el.click();
+          return true;
+        }
+        return false;
+      });
+      if (!clicked) throw new AuthedLoginError("LOGIN_FAILED", "email verify option not found", 502);
+      await sleep(3000);
+
+      const { code, error } = await mailtmCode(email, email_password, sentAt);
+      if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
+
+      const codeEl = (
+        await page.evaluateHandle(() =>
+          [...document.querySelectorAll("input")].find((i) => i.offsetParent && /digit|code/i.test(i.placeholder || "")),
+        )
+      ).asElement();
+      if (!codeEl) throw new AuthedLoginError("LOGIN_FAILED", "code input not found", 502);
+      await codeEl.click({ clickCount: 3 });
+      await page.keyboard.press("Backspace");
+      await page.keyboard.type(code, { delay: 180 });
+      await sleep(500);
+      const len = await page.evaluate((el) => (el.value || "").length, codeEl);
+      if (len !== 6) throw new AuthedLoginError("LOGIN_FAILED", `code not entered (len ${len})`, 502);
+
+      const submit = (
+        await page.evaluateHandle(() =>
+          [...document.querySelectorAll("[role=dialog] button, button")].find(
+            (b) => b.offsetParent && /^\s*(next|verify|submit|continue|confirm)\s*$/i.test(b.innerText || "") && !b.disabled,
+          ),
+        )
+      ).asElement();
+      if (submit) await submit.click();
+      else {
+        await codeEl.focus();
+        await page.keyboard.press("Enter");
+      }
+
+      const after = await waitOutcome(page, LOGIN_TIMEOUT_MS / 2);
+      if (after === "sessionid") return await finish(page, px, t0);
+      if (after === "captcha") throw new AuthedLoginError("LOGIN_CAPTCHA", "captcha after code", 409);
+      if (after === "bad_code") throw new AuthedLoginError("LOGIN_BAD_CODE", "TikTok rejected the code", 502);
+      throw new AuthedLoginError("LOGIN_CHECKPOINT", `still not in after code (state "${after}")`, 502);
+    } catch (e) {
+      if (e instanceof AuthedLoginError) throw e;
+      const timeout = /timeout|timed out/i.test(e.message);
+      throw new AuthedLoginError(timeout ? "LOGIN_TIMEOUT" : "LOGIN_FAILED", e.message, timeout ? 504 : 502);
+    } finally {
+      if (context) await context.close().catch(() => {});
+      running--;
+    }
+  }
+
+  async function finish(page, px, t0) {
+    const cookies = await page.cookies("https://www.tiktok.com");
+    const header = [...new Map(cookies.map((c) => [c.name, `${c.name}=${c.value}`])).values()].join("; ");
+    const cuser = cookies.find((c) => c.name === "sessionid");
+    console.log(`[Authed login] ok in ${Date.now() - t0}ms${px ? ` via ${maskProxy(px)}` : ""} (${cookies.length} cookies)`);
+    // uid_tt in the cookie is a hashed token, not the numeric id — the caller
+    // fills the real uid from a later page read, so we don't return one here.
+    return { cookie: header, has_sessionid: !!cuser, ms: Date.now() - t0 };
+  }
+
+  return { login, get running() { return running; } };
+}
+
+/** Poll the page for a terminal login state. */
+async function waitOutcome(page, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    await sleep(1500);
+    const ck = await page.cookies("https://www.tiktok.com");
+    if (ck.some((c) => c.name === "sessionid" && c.value)) return "sessionid";
+    const s = await page.evaluate(() => {
+      const body = document.body?.innerText || "";
+      const dlg = document.querySelector("[role=dialog]")?.innerText || "";
+      return {
+        captcha: !!document.querySelector('[id*="captcha" i], .secsdk-captcha-drag-icon, [class*="captcha_verify"]'),
+        verify: /Verify it.?s really you|Verify identity|6-digit code/i.test(dlg + body),
+        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find|too many attempts/i.test(body),
+        badcode: /(incorrect|invalid|wrong).{0,20}code|code.{0,20}(incorrect|expired|invalid)/i.test(dlg + body),
+      };
+    });
+    if (s.captcha) return "captcha";
+    if (s.badcode) return "bad_code";
+    if (s.badpass) return "bad_password";
+    if (s.verify) return "verify";
+  }
+  return "timeout";
+}
