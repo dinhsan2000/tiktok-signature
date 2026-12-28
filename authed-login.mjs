@@ -343,7 +343,7 @@ async function waitOutcome(page, timeoutMs) {
         // TikTok renders in the proxy's locale — match English AND Vietnamese.
         verify: /Verify it.?s really you|Verify identity|6-digit code|send (a )?(verification )?code|xác minh|xác nhận danh tính|mã (gồm )?6 (chữ )?số|gửi mã/i.test(t),
         throttled: /too many attempts|maximum number of attempts|try again later|Too many login|quá nhiều lần|thử lại sau/i.test(t),
-        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find|sai mật khẩu|mật khẩu.{0,20}không đúng|không tìm thấy tài khoản/i.test(t),
+        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|account doesn.?t exist|couldn.?t find|sai mật khẩu|mật khẩu.{0,20}không đúng|không tìm thấy tài khoản|tài khoản không tồn tại/i.test(t),
         badcode: /(incorrect|invalid|wrong).{0,20}code|code.{0,20}(incorrect|expired|invalid)|mã.{0,20}(không đúng|không hợp lệ|hết hạn|sai)/i.test(t),
       };
     });
