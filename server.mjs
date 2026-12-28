@@ -59,8 +59,10 @@ import { createLiveRooms, LiveRoomError } from "./live-rooms.mjs";
 import { createAuthedPages, AuthedPageError } from "./authed-pages.mjs";
 import { createAuthedLogin, AuthedLoginError } from "./authed-login.mjs";
 
-// Use stealth plugin with default evasions
-puppeteer.use(StealthPlugin());
+// Use stealth plugin with default evasions. Skipped in LOGIN-ONLY (OMO) mode:
+// OMOBrowser does its own fingerprinting, and stealth's evaluateOnNewDocument
+// hooks fight OMO's context handling → "Cannot find context".
+if (process.env.SIGNER_LOGIN_ONLY !== "1") puppeteer.use(StealthPlugin());
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8080;
@@ -423,6 +425,10 @@ async function launchOmoLoginBrowser(px, username) {
   if (!fs.existsSync(exe)) throw new AuthedLoginError("LOGIN_FAILED", `OMOBrowser not found: ${exe}`, 500);
   const safe = String(username || "default").replace(/[^\w.-]/g, "_");
   const profile = path.join(__dirname, ".omo-login-profiles", safe);
+  // Clear the profile each run so a session left by a previous login can't make
+  // TikTok redirect "already logged in" and break the login-form flow. The device
+  // is seeded from the profile PATH (unchanged), so clearing keeps it stable.
+  try { fs.rmSync(profile, { recursive: true, force: true }); } catch { /* none */ }
   fs.mkdirSync(path.dirname(profile), { recursive: true });
   const args = ["--no-first-run", "--no-default-browser-check", "--window-size=1366,900"];
   if (px) {
@@ -2070,8 +2076,14 @@ server.listen(PORT, () => {
     `  GET  /restart   - Retire all identities and warm a fresh pool`,
   );
 
-  // Warm the pool on startup
-  warmPool().catch((e) => console.error("[Server] Init failed:", e.message));
+  // Warm the pool on startup — skipped in LOGIN-ONLY mode (an OMO login box
+  // never signs, so the signing pool is dead weight AND its Chrome contends with
+  // the OMO browser → "Cannot find context").
+  if (process.env.SIGNER_LOGIN_ONLY === "1") {
+    console.log("[Server] LOGIN-ONLY: bỏ qua warm pool ký");
+  } else {
+    warmPool().catch((e) => console.error("[Server] Init failed:", e.message));
+  }
 });
 
 // Graceful shutdown
