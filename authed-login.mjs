@@ -107,6 +107,7 @@ export function createAuthedLogin(deps) {
       // Wait for one of: sessionid (rare — no verify), verify dialog, a captcha, or an error.
       const state = await waitOutcome(page, LOGIN_TIMEOUT_MS / 3);
       if (state === "sessionid") return await finish(page, px, t0);
+      if (state === "throttled") throw new AuthedLoginError("LOGIN_THROTTLED", "TikTok chặn tạm (thử lại quá nhiều) — chờ rồi thử lại", 429);
       if (state === "captcha") throw new AuthedLoginError("LOGIN_CAPTCHA", "slider/puzzle captcha appeared", 409);
       if (state === "bad_password") throw new AuthedLoginError("LOGIN_BAD_PASSWORD", "wrong password / account not found", 401);
       if (state !== "verify") throw new AuthedLoginError("LOGIN_FAILED", `unexpected state "${state}"`, 502);
@@ -158,6 +159,7 @@ export function createAuthedLogin(deps) {
 
       const after = await waitOutcome(page, LOGIN_TIMEOUT_MS / 2);
       if (after === "sessionid") return await finish(page, px, t0);
+      if (after === "throttled") throw new AuthedLoginError("LOGIN_THROTTLED", "TikTok chặn tạm sau khi nhập mã", 429);
       if (after === "captcha") throw new AuthedLoginError("LOGIN_CAPTCHA", "captcha after code", 409);
       if (after === "bad_code") throw new AuthedLoginError("LOGIN_BAD_CODE", "TikTok rejected the code", 502);
       throw new AuthedLoginError("LOGIN_CHECKPOINT", `still not in after code (state "${after}")`, 502);
@@ -197,11 +199,13 @@ async function waitOutcome(page, timeoutMs) {
       return {
         captcha: !!document.querySelector('[id*="captcha" i], .secsdk-captcha-drag-icon, [class*="captcha_verify"]'),
         verify: /Verify it.?s really you|Verify identity|6-digit code/i.test(dlg + body),
-        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find|too many attempts/i.test(body),
+        throttled: /too many attempts|maximum number of attempts|try again later|Too many login/i.test(dlg + body),
+        badpass: /(incorrect|wrong).{0,30}(password|account)|Account not found|couldn.?t find/i.test(body),
         badcode: /(incorrect|invalid|wrong).{0,20}code|code.{0,20}(incorrect|expired|invalid)/i.test(dlg + body),
       };
     });
     if (s.captcha) return "captcha";
+    if (s.throttled) return "throttled";
     if (s.badcode) return "bad_code";
     if (s.badpass) return "bad_password";
     if (s.verify) return "verify";
