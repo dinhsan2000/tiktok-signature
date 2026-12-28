@@ -261,6 +261,14 @@ export function createAuthedLogin(deps) {
         await codeEl.focus();
         await page.keyboard.press("Enter");
       }
+      await sleep(2500);
+      const postSubmit = await page.evaluate(() => {
+        const scope = document.querySelector("[role=dialog]") || document.body;
+        const inp = scope.querySelector("input");
+        const btn = [...scope.querySelectorAll("button")].find((b) => b.offsetParent && /next|verify|submit|continue|confirm/i.test(b.innerText || ""));
+        return { text: (scope.innerText || "").slice(0, 220).replace(/\s+/g, " "), inVal: (inp?.value || "").length, nextDisabled: btn ? btn.disabled : null };
+      });
+      console.log(`[Authed login] sau Next (found=${!!submit}): ${JSON.stringify(postSubmit)}`);
 
       const after = await waitOutcome(page, LOGIN_TIMEOUT_MS / 2);
       if (after === "sessionid") return await finish(page, px, t0);
