@@ -18,6 +18,17 @@ const MAIL_POLL_MS = Number(process.env.AUTHED_MAIL_POLL_MS) || 5_000;
 const MAIL_POLL_TRIES = Number(process.env.AUTHED_MAIL_POLL_TRIES) || 24;
 const MAILTM = "https://api.mail.tm";
 
+// Every supported mailbox speaks the SAME mail.tm API — only the base URL
+// differs (mail.tm, mail.gw, a vendor's clone). `mail_provider` on the nick
+// names it: a short alias, OR a full https base URL. Empty → mail.tm.
+const MAIL_ALIASES = { mailtm: "https://api.mail.tm", "mail.tm": "https://api.mail.tm", mailgw: "https://api.mail.gw", "mail.gw": "https://api.mail.gw" };
+function mailBase(provider) {
+  const p = String(provider || "").trim();
+  if (!p) return MAILTM;
+  if (/^https?:\/\//i.test(p)) return p.replace(/\/+$/, "");
+  return MAIL_ALIASES[p.toLowerCase()] || MAILTM;
+}
+
 export class AuthedLoginError extends Error {
   constructor(code, message, http = 502) {
     super(message);
@@ -33,25 +44,25 @@ function captchaExtEnabled() {
   return !!(process.env.CAPTCHA_EXT_DIR || process.env.OMOCAPTCHA_DIR);
 }
 
-/** mail.tm: newest 6-digit code from a mail created after `after`. null if none yet. */
-async function mailtmCode(email, password, after) {
+/** mail.tm API (base per `mailBase`): newest 6-digit code from a mail created after `after`. */
+async function mailtmCode(email, password, after, base = MAILTM) {
   let token;
   try {
-    const r = await fetch(`${MAILTM}/token`, {
+    const r = await fetch(`${base}/token`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ address: email, password }),
     });
-    if (!r.ok) return { error: `mail.tm token HTTP ${r.status}` };
+    if (!r.ok) return { error: `mail token HTTP ${r.status} (${base})` };
     token = (await r.json()).token;
   } catch (e) {
-    return { error: `mail.tm token: ${e.message}` };
+    return { error: `mail token: ${e.message}` };
   }
-  if (!token) return { error: "mail.tm token empty" };
+  if (!token) return { error: "mail token empty" };
   for (let i = 0; i < MAIL_POLL_TRIES; i++) {
     await sleep(MAIL_POLL_MS);
     try {
-      const list = (await (await fetch(`${MAILTM}/messages`, { headers: { Authorization: `Bearer ${token}` } })).json())["hydra:member"] || [];
+      const list = (await (await fetch(`${base}/messages`, { headers: { Authorization: `Bearer ${token}` } })).json())["hydra:member"] || [];
       const hit = list
         .filter((m) => Date.parse(m.createdAt) > after && /\b\d{6}\b/.test(m.subject || ""))
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
@@ -72,7 +83,7 @@ export function createAuthedLogin(deps) {
    * @throws {AuthedLoginError} LOGIN_BAD_PASSWORD · LOGIN_CAPTCHA · LOGIN_CODE_UNAVAILABLE ·
    *   LOGIN_NEEDS_CODE · LOGIN_CHECKPOINT · LOGIN_FAILED
    */
-  async function login({ username, password, email, email_password, proxy }) {
+  async function login({ username, password, email, email_password, proxy, mail_provider }) {
     if (!username || !password) throw new AuthedLoginError("LOGIN_BAD_INPUT", "username + password required", 400);
     if (running >= 1) throw new AuthedLoginError("LOGIN_BUSY", "a login is already running", 503);
     let px = proxy ? parseProxy(proxy) : null;
@@ -143,7 +154,7 @@ export function createAuthedLogin(deps) {
       if (!clicked) throw new AuthedLoginError("LOGIN_FAILED", "email verify option not found", 502);
       await sleep(3000);
 
-      const { code, error } = await mailtmCode(email, email_password, sentAt);
+      const { code, error } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
       if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
 
       const codeEl = (
