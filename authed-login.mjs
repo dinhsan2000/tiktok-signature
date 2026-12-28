@@ -212,7 +212,13 @@ export function createAuthedLogin(deps) {
       const typeKeys = async () => {
         await codeEl.click({ clickCount: 3 }).catch(() => {});
         await page.keyboard.press("Backspace").catch(() => {});
-        await codeEl.type(code, { delay: 160 });
+        await codeEl.focus().catch(() => {});
+        // sendCharacter uses CDP Input.insertText → a trusted `input` event React
+        // accepts, and NOT a keydown the extension's key hook can swallow.
+        for (const ch of code) {
+          await page.keyboard.sendCharacter(ch);
+          await sleep(70);
+        }
         await sleep(400);
         return page.evaluate((el) => (el.value || "").length, codeEl);
       };
