@@ -189,7 +189,7 @@ export function createAuthedLogin(deps) {
 
       const { code, error, subject, createdAt } = await mailtmCode(email, email_password, sentAt, mailBase(mail_provider));
       if (!code) throw new AuthedLoginError("LOGIN_CODE_UNAVAILABLE", error || "no code", 502);
-      console.log(`[Authed login] mã=${code} từ mail "${subject}" (${createdAt}); sentAt=${new Date(sentAt).toISOString()}`);
+      console.log(`[Authed login] lấy được mã từ mail "${subject}" (${createdAt}); sentAt=${new Date(sentAt).toISOString()}`);
 
       // Scope the search to the verify dialog so an input injected by the captcha
       // extension can't be picked; prefer a code-labelled input, else the first
